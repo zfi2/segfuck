@@ -35,6 +35,83 @@ patched binary still runs (most of the time 😭), but reverse engineering it be
 - **ida**: gets fucked up hard, but usually loads with complaints
 - **the binary**: should still run (in most cases)
 
+## deeper dive into what it does
+### before (normal ELF):
+```
+memory layout:
+┌─────────────────────────┐ ← 0x400000 (typical base)
+│     .text segment       │   
+│   (original code)       │
+├─────────────────────────┤
+│     .data segment       │
+│   (initialized data)    │
+├─────────────────────────┤
+│     .bss segment        │
+│  (uninitialized data)   │ ← small/reasonable size
+└─────────────────────────┘
+
+EP: 0x401234 → jumps directly to main()
+```
+
+### after segfuck rituals:
+```
+memory layout:
+┌─────────────────────────┐ ← 0x400000 
+│     .text segment       │   
+│   (original code)       │ ← original EP (now orphaned)
+├─────────────────────────┤
+│     .data segment       │
+├─────────────────────────┤
+│     .bss segment        │
+├─────────────────────────┤ ← end of legit segments
+│                         │
+│   [page alignment]      │
+│                         │
+├─────────────────────────┤ ← new code cave @ calculated vaddr
+│  JMP +0x19 (5 bytes)    │ ← jump #1
+│  JMP +0x14 (5 bytes)    │ ← jump #2  
+│  JMP +0x0F (5 bytes)    │ ← jump #3
+│       ...               │ ← 50,000 more jumps
+│  JMP +0x05 (5 bytes)    │ ← jump #49,999
+│  JMP original_entry     │ ← final jump to real code
+├─────────────────────────┤
+│                         │
+│   FAKE MASSIVE BSS      │ ← 4GB+ of "memory" 
+│   (p_memsz trolling)    │   (exists in memory map only)
+│                         │
+│                         │
+└─────────────────────────┘ ← 4GB later...
+
+new EP: code_cave_base → starts the jump sled fuckery
+
+File Layout:
+┌─────────────────────────┐
+│    ELF Header           │ ← e_entry now points to code cave
+│   (e_shoff = 0,         │ ← section header table nuked
+│    e_shnum = 0xFFFF)    │   
+├─────────────────────────┤
+│  program header table   │ ← PT_NOTE converted to PT_LOAD
+│  (PT_NOTE → PT_LOAD)    │   with p_align = 1
+├─────────────────────────┤
+│   original segments     │
+│      (.text, .data)     │
+├─────────────────────────┤
+│   [padding to page]     │
+├─────────────────────────┤ ← appended at EOF
+│   jump sled code        │ ← 50k * 5 bytes = 250KB of jumps
+│   (JMP JMP JMP...)      │
+└─────────────────────────┘
+```
+
+**how it affects runtime execution:**
+```
+program starts → new EP (code cave)
+     ↓
+JMP #1 → JMP #2 → JMP #3 → ... → JMP #50000
+     ↓
+original EP → main() → program runs normally
+```
+
 ## how to use
 
 ```bash
@@ -56,6 +133,14 @@ cargo build --release
 ```
 
 output ends up in `target/release/`
+
+## dependencies
+- **rust**: 1.70+ (uses 2024 edition)  
+- **clap**: 4.5+ (CLI argument parsing)
+- **elf**: 0.8+ (ELF parsing/manipulation)
+- **env_logger + log**: logging
+
+targets linux x86_64 primarily, but should work on any platform where the ELF runs
 
 ## warnings + cya clause
 
