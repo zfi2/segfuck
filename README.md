@@ -65,4 +65,4 @@ output ends up in `target/release/`
 - no warranty. not responsible if your binary explodes or summons demons or some other insane shit
 
 ## license
-this project is licensed under the GNU General Public License v3.0 license. See the [LICENSE](LICENSE) file for details.
+this project is licensed under the GNU General Public License v3.0 license. see the [LICENSE](LICENSE) file for details.
