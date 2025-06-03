@@ -38,7 +38,7 @@ patched binary still runs (most of the time 😭), but reverse engineering it be
 ## how to use
 
 ```bash
-./elf_fucker --input <original.elf> --output <patched.elf> --jumps <num_jumps>
+./segfuck --input <original.elf> --output <patched.elf> --jumps <num_jumps>
 ```
 
 - `--input` or `-i`: path to the clean elf
@@ -50,8 +50,8 @@ patched binary still runs (most of the time 😭), but reverse engineering it be
 requires rust + cargo
 
 ```bash
-git clone <repo_url>
-cd <project_dir>
+git clone https://github.com/zfi2/segfuck.git
+cd segfuck
 cargo build --release
 ```
 
