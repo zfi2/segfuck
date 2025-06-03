@@ -63,3 +63,6 @@ output ends up in `target/release/`
 - patching binaries like this can cause instability or weird crashes
 - some systems or loaders might hate what you’ve done (they most likely will)
 - no warranty. not responsible if your binary explodes or summons demons or some other insane shit
+
+## license
+this project is licensed under the GNU General Public License v3.0 license. See the [LICENSE](LICENSE) file for details.
