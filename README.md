@@ -1,153 +1,99 @@
 # segfuck
 
-segfuck takes a normal elf binary and performs satanic rituals on it
-the goal is to make static analysis tools like ghidra and ida pro throw a fit, crash, or at least waste a bunch of time
-patched binary still runs (most of the time 😭), but reverse engineering it becomes a pain in the ass
+segfuck takes a normal linux program (an elf file) and performs satanic rituals on it. the program still runs, but some
+reverse engineering tools fall over just from opening it :3
+
+i made this in june 2025 to annoy ghidra and ida. it's the end of 2026 now, and ghidra STILL crashes 😭
+
+note: this is a prank, not protection. a small script can undo all of it in under a tenth of a second,
+[here's how](#how-to-undo-it).
 
 ## what it does
 
-### 1. entry point hijack + code cave
-- grabs the `PT_NOTE` segment from the program header table
-- flips it into a `PT_LOAD` segment with `R-X` permissions
-- allocates it a new virtual address right after the last legit segment
-- appends our jump sled code to the file’s end
-- updates the entry point to jump into our sled first
+**1. jumps. so many jumps.** every program has an entry point, the spot where it starts. segfuck adds a long chain of
+`jmp` instructions and starts the program there instead. each one only jumps to the next one, and the last one jumps to
+the real start.
 
-### 2. jump sled
-- builds a chain of `JMP rel32` instructions (you choose how many, but 50k seems to be the sweet spot)
-- sled eventually jumps back to the original entry point
-- more jumps = more annoyance for analysis tools
-
-### 3. nukes the section header table (ghidra hates this, apparently)
-- sets `e_shoff` to 0
-- sets `e_shnum` to `0xFFFF`
-- sets `e_shentsize` to 1
-- sets `e_shstrndx` to 0
-- ghidra usually crashes or chokes trying to parse this nonsense, ida throws a warning.
-
-### 4. segment trolling (slowing down ida)
-- fucks up `p_memsz` for our code cave to include a fat, fake `.bss` (like 4gb+)
-- sets `p_align` to 1 — technically fine but weird af
-- ida tries to model the whole thing, becomes INSANELY slow
-
-### results
-- **ghidra**: often dies or fails to load properly
-- **ida**: gets fucked up hard, but usually loads with complaints
-- **the binary**: should still run (in most cases)
-
-## deeper dive into what it does
-### before (normal ELF):
 ```
-memory layout:
-┌─────────────────────────┐ ← 0x400000 (typical base)
-│     .text segment       │   
-│   (original code)       │
-├─────────────────────────┤
-│     .data segment       │
-│   (initialized data)    │
-├─────────────────────────┤
-│     .bss segment        │
-│  (uninitialized data)   │ ← small/reasonable size
-└─────────────────────────┘
-
-EP: 0x401234 → jumps directly to main()
+before:   start → your program
+after:    start → jmp → jmp → jmp → ... → jmp → your program
 ```
 
-### after segfuck rituals:
-```
-memory layout:
-┌─────────────────────────┐ ← 0x400000 
-│     .text segment       │   
-│   (original code)       │ ← original EP (now orphaned)
-├─────────────────────────┤
-│     .data segment       │
-├─────────────────────────┤
-│     .bss segment        │
-├─────────────────────────┤ ← end of legit segments
-│                         │
-│   [page alignment]      │
-│                         │
-├─────────────────────────┤ ← new code cave @ calculated vaddr
-│  JMP +0x19 (5 bytes)    │ ← jump #1
-│  JMP +0x14 (5 bytes)    │ ← jump #2  
-│  JMP +0x0F (5 bytes)    │ ← jump #3
-│       ...               │ ← 50,000 more jumps
-│  JMP +0x05 (5 bytes)    │ ← jump #49,999
-│  JMP original_entry     │ ← final jump to real code
-├─────────────────────────┤
-│                         │
-│   FAKE MASSIVE BSS      │ ← 4GB+ of "memory" 
-│   (p_memsz trolling)    │   (exists in memory map only)
-│                         │
-│                         │
-└─────────────────────────┘ ← 4GB later...
+your cpu is through 50,000 of them before you notice. ghidra looks at the first one, wants to know where it goes, so it
+looks at the next one, wants to know where THAT one goes... and at some point it runs out of stack and dies (×_×)
 
-new EP: code_cave_base → starts the jump sled fuckery
+**2. a broken section table.** that's the table of contents of the file: where the code is, where the text is, and so on.
+linux doesn't need it to run a program, but a lot of tools want it. segfuck deletes the pointer to it, and says it has
+65,535 entries with a size of one byte each. good luck finding them ¯\\\_(ツ)\_/¯
 
-File Layout:
-┌─────────────────────────┐
-│    ELF Header           │ ← e_entry now points to code cave
-│   (e_shoff = 0,         │ ← section header table nuked
-│    e_shnum = 0xFFFF)    │   
-├─────────────────────────┤
-│  program header table   │ ← PT_NOTE converted to PT_LOAD
-│  (PT_NOTE → PT_LOAD)    │   with p_align = 1
-├─────────────────────────┤
-│   original segments     │
-│      (.text, .data)     │
-├─────────────────────────┤
-│   [padding to page]     │
-├─────────────────────────┤ ← appended at EOF
-│   jump sled code        │ ← 50k * 5 bytes = 250KB of jumps
-│   (JMP JMP JMP...)      │
-└─────────────────────────┘
-```
+**3. 4 gb of nothing.** the program asks for 4 gb of extra memory that it never touches. that costs no disk space and no
+real ram, but a tool that wants to look at everything is going to have a long day.
 
-**how it affects runtime execution:**
-```
-program starts → new EP (code cave)
-     ↓
-JMP #1 → JMP #2 → JMP #3 → ... → JMP #50000
-     ↓
-original EP → main() → program runs normally
-```
+## what breaks
 
-## how to use
+tested on 30 december 2026:
 
-```bash
-./segfuck --input <original.elf> --output <patched.elf> --jumps <num_jumps>
-```
+| tool | what happens |
+| --- | --- |
+| ghidra 12.1.2 and 12.2 | 1,000 jumps are enough, the import dies within seconds, mostly with a `StackOverflowError` |
+| objdump, nm, gdb | "file format not recognized", they don't even try |
+| lldb, llvm-objdump, readelf | still open it, but all function names and sections are gone |
+| ida | got INSANELY slow when i tested it in 2025, i haven't tried a newer one |
 
-- `--input` or `-i`: path to the clean elf
-- `--output` or `-o`: path for the mangled mess
-- `--jumps` or `-j`: number of jmp hops in the sled before hitting the real entry point (tested with 50k)
+note: ghidra was tested with its command line import (`analyzeHeadless`), not in the normal window. the 4 gb alone are
+mean too: a tiny program that takes it 8 seconds wasn't done after 100.
 
-## building it
+## how to use it
 
-requires rust + cargo
+you need [rust](https://rustup.rs) 1.85 or newer.
 
 ```bash
 git clone https://github.com/zfi2/segfuck.git
 cd segfuck
 cargo build --release
+target/release/segfuck --input program --output cursed --jumps 50000
 ```
 
-output ends up in `target/release/`
+your original file stays as it is, and `cursed` is the new one.
 
-## dependencies
-- **rust**: 1.70+ (uses 2024 edition)  
-- **clap**: 4.5+ (CLI argument parsing)
-- **elf**: 0.8+ (ELF parsing/manipulation)
-- **env_logger + log**: logging
+| option | what it does |
+| --- | --- |
+| `-i`, `--input` | the program you want to ruin |
+| `-o`, `--output` | where the ruined one goes. it overwrites what's there |
+| `-j`, `--jumps` | how many jumps. each one is 5 bytes, so 50,000 make the file 250 kb bigger |
+| `-b`, `--bss` | how much fake memory, in mb. normally 4096 (256 for 32-bit programs), 0 turns it off |
 
-targets linux x86_64 primarily, but should work on any platform where the ELF runs
+## when it doesn't work
 
-## warnings + cya clause
+it was tested on 11 programs (c, rust and go, 32-bit and 64-bit, even bash and python themselves), and all of them still
+ran. but:
 
-- this tool was coded for EDUCATIONAL PURPOSES ONLY, don't be dumb please
-- patching binaries like this can cause instability or weird crashes
-- some systems or loaders might hate what you’ve done (they most likely will)
-- no warranty. not responsible if your binary explodes or summons demons or some other insane shit
+- **it only knows x86.** 32-bit and 64-bit linux programs, nothing for arm.
+- **"The original entry point is too far away"** either that's a crazy number of jumps, or you're segfucking the same
+  program twice. the 4 gb from the first time are in the way then. once is enough, trust me.
+- **it crashes right at the start?** then something limits its memory, and 4 gb is too much. use `--bss 0`.
+- **"No PT_NOTE segment found"** segfuck overwrites a note in the file that isn't needed to run it. no note, no ritual.
+- **"Only one PT_NOTE segment in there"** the fake memory needs a second note, and some programs don't have one. you
+  still get the jumps and the broken table.
 
-## license
-this project is licensed under the GNU General Public License v3.0 license. see the [LICENSE](LICENSE) file for details.
+keep the original. always. if the new one summons demons, that's between you and them.
+
+## how to undo it
+
+1. start at the entry point and follow the jumps until you land on something outside the chain. that's the real start.
+2. write that address back into the header.
+3. turn the two segments that segfuck added back off.
+4. the section table is still in the file, but the header lies about it. it's usually at the very end of the original
+   part, right before the jumps (go puts it near the start). put the pointer back, and also the entry size (64 bytes, or
+   40 for 32-bit), the real number of entries, and which entry has the section names (usually the last one).
+
+that's all, ghidra and objdump are happy again. so please don't use this to hide a secret in your program, it won't stay
+one.
+
+## please be nice
+
+this is for learning, for messing with your friends, and for finding out what your tools can't handle. don't be dumb with
+it, and don't use it on things that aren't yours.
+
+there's no warranty, and the license is the [gpl v3](LICENSE). if you break another tool with it, tell me, i want to
+know ^^
