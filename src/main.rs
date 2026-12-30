@@ -1,11 +1,12 @@
 use clap::Parser;
 use elf::abi;
-use elf::endian::AnyEndian;
+use elf::endian::{AnyEndian, EndianParse};
 use elf::file::Class;
 use elf::segment::ProgramHeader;
 use elf::ElfBytes;
 use std::error::Error;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -16,6 +17,9 @@ struct Args {
     output: String,
     #[clap(short, long)]
     jumps: u32,
+    /// Size of the fake .bss in MB, 0 turns it off [default: 4096, or 256 for 32-bit]
+    #[clap(short, long)]
+    bss: Option<u64>,
 }
 
 fn create_jump(ip: u64, destination: u64) -> [u8; 5] {
@@ -35,7 +39,40 @@ fn write_u64_le(slice: &mut [u8], offset: usize, value: u64) {
     slice[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+struct Segment {
+    flags: u32,
+    file_offset: u64,
+    vaddr: u64,
+    file_size: u64,
+    mem_size: u64,
+}
+
+/// Turns the program header at `offset` into a PT_LOAD segment
+fn write_load_segment(bytes: &mut [u8], offset: usize, is_64bit: bool, seg: &Segment) {
+    write_u32_le(bytes, offset, abi::PT_LOAD);
+    if is_64bit {
+        write_u32_le(bytes, offset + 4, seg.flags);
+        write_u64_le(bytes, offset + 8, seg.file_offset);
+        write_u64_le(bytes, offset + 16, seg.vaddr);
+        write_u64_le(bytes, offset + 24, seg.vaddr);
+        write_u64_le(bytes, offset + 32, seg.file_size);
+        write_u64_le(bytes, offset + 40, seg.mem_size);
+        write_u64_le(bytes, offset + 48, 1); // p_align = 1
+    } else {
+        write_u32_le(bytes, offset + 4, seg.file_offset as u32);
+        write_u32_le(bytes, offset + 8, seg.vaddr as u32);
+        write_u32_le(bytes, offset + 12, seg.vaddr as u32);
+        write_u32_le(bytes, offset + 16, seg.file_size as u32);
+        write_u32_le(bytes, offset + 20, seg.mem_size as u32);
+        write_u32_le(bytes, offset + 24, seg.flags);
+        write_u32_le(bytes, offset + 28, 1); // p_align = 1
+    }
+}
+
 fn patch(args: &Args) -> Result<(), Box<dyn Error>> {
+    if fs::canonicalize(&args.output).is_ok_and(|output| fs::canonicalize(&args.input).is_ok_and(|input| input == output)) {
+        return Err("Input and output are the same file, keep the original!".into());
+    }
     let mut file_bytes = fs::read(&args.input)?;
 
     let elf_obj = match ElfBytes::<AnyEndian>::minimal_parse(file_bytes.as_slice()) {
@@ -43,10 +80,14 @@ fn patch(args: &Args) -> Result<(), Box<dyn Error>> {
         Err(e) => return Err(format!("Failed to parse ELF file: {}", e).into()),
     };
 
+    // The jumps are x86 code, anything else would only end up broken
+    if !matches!(elf_obj.ehdr.e_machine, abi::EM_X86_64 | abi::EM_386) || !elf_obj.ehdr.endianness.is_little() {
+        return Err("This isn't an x86 program.".into());
+    }
+
     let is_64bit = match elf_obj.ehdr.class {
         Class::ELF64 => true,
         Class::ELF32 => false,
-        _ => return Err("Unsupported ELF class".into()),
     };
     log::debug!("ELF Class: {}, Endian: {:?}", if is_64bit { "64-bit" } else { "32-bit" }, elf_obj.ehdr.endianness);
 
@@ -66,16 +107,14 @@ fn patch(args: &Args) -> Result<(), Box<dyn Error>> {
         None => return Err("Failed to retrieve segment/program headers.".into()),
     };
 
-    let mut note_phdr_for_code_cave_opt: Option<(usize, u64)> = None; 
-    for (idx, phdr_item) in phdrs_vec.iter().enumerate() {
-        let phdr_struct_offset_in_file = original_e_phoff + (idx as u64 * original_e_phentsize as u64);
-        if phdr_item.p_type == abi::PT_NOTE && note_phdr_for_code_cave_opt.is_none() {
-            note_phdr_for_code_cave_opt = Some((idx, phdr_struct_offset_in_file));
-            break; 
-        }
-    }
-    let (_code_cave_note_idx, code_cave_phdr_sfo) = 
-        note_phdr_for_code_cave_opt.ok_or("No PT_NOTE segment found for code cave.")?;
+    // The first PT_NOTE becomes the code cave, the second one (if there is one) the fake .bss
+    let mut note_phdr_offsets = phdrs_vec
+        .iter()
+        .enumerate()
+        .filter(|(_, phdr)| phdr.p_type == abi::PT_NOTE)
+        .map(|(idx, _)| (original_e_phoff + idx as u64 * original_e_phentsize as u64) as usize);
+    let code_cave_phdr_offset = note_phdr_offsets.next().ok_or("No PT_NOTE segment found for code cave.")?;
+    let bss_phdr_offset = note_phdr_offsets.next();
 
     // Code cave setup
     let page_size: u64 = 0x1000;
@@ -90,15 +129,20 @@ fn patch(args: &Args) -> Result<(), Box<dyn Error>> {
     let code_cave_base_vaddr = (max_vaddr_plus_memsz + page_size - 1) & !(page_size - 1);
     log::debug!("Code cave VAddr: {:#x}", code_cave_base_vaddr);
 
-    let current_eof_A = file_bytes.len() as u64;
-    let padding_A = (page_size - (current_eof_A % page_size)) % page_size;
-    if padding_A > 0 { file_bytes.extend(vec![0u8; padding_A as usize]); }
+    let current_eof = file_bytes.len() as u64;
+    let padding = (page_size - (current_eof % page_size)) % page_size;
+    if padding > 0 { file_bytes.extend(vec![0u8; padding as usize]); }
     let code_cave_file_offset = file_bytes.len() as u64;
     
     let mut jump_instructions_payload = Vec::new();
     let new_elf_entry_point_va = code_cave_base_vaddr; 
     
     let total_jumps_in_chain = args.jumps.saturating_add(1); 
+    // A jump reaches 2GB far, and the last one has to make it back to the original entry point
+    let code_cave_end = code_cave_base_vaddr + total_jumps_in_chain as u64 * 5;
+    if code_cave_end.saturating_sub(orig_entry_point_from_elf) > i32::MAX as u64 {
+        return Err("The original entry point is too far away for a jump. Too many jumps, or did you segfuck this one already?".into());
+    }
     let mut current_target_va_for_sled = orig_entry_point_from_elf;
     let mut reversed_jumps_to_add: Vec<[u8;5]> = Vec::new();
     for i in 0..total_jumps_in_chain {
@@ -124,60 +168,59 @@ fn patch(args: &Args) -> Result<(), Box<dyn Error>> {
     write_u16_le(&mut file_bytes, e_shnum_offset_sht, 0xFFFF);
     write_u16_le(&mut file_bytes, e_shstrndx_offset_sht, 0);
 
-    // PHT e_phnum
-    let e_phnum_offset_elf_header = if is_64bit { 56 } else { 44 };
-    write_u16_le(&mut file_bytes, e_phnum_offset_elf_header, original_e_phnum);
-
-    // Patch ELF Header: e_entry (ppoints to the code cave)
+    // Patch ELF Header: e_entry (points to the code cave)
     let e_entry_abs_file_offset = 24;
     if is_64bit { write_u64_le(&mut file_bytes, e_entry_abs_file_offset, new_elf_entry_point_va); }
     else { write_u32_le(&mut file_bytes, e_entry_abs_file_offset, new_elf_entry_point_va as u32); }
 
-    // Patch the code cave segment (from PT_NOTE)
-    write_u32_le(&mut file_bytes, code_cave_phdr_sfo as usize + 0, abi::PT_LOAD.into()); 
-    
-    // big (but not too big) BSS (cant be too big, otherwise program doesn't execute at all)
-    let desired_bss_size: u64 = if is_64bit { 0x1_0000_0000 } else { 0x1000_0000 }; // 4GB / 256MB
-    let code_cave_memsz = jump_code_total_len.saturating_add(desired_bss_size);
-    
-    // SET p_align = 1 for the code cave
-    let code_cave_align_val: u64 = 1; 
-    
-    log::debug!("Code cave segment: p_filesz={:#x}, p_memsz={:#x}, p_align={}", 
-        jump_code_total_len, code_cave_memsz, code_cave_align_val);
+    // Patch the code cave segment (from the first PT_NOTE)
+    write_load_segment(&mut file_bytes, code_cave_phdr_offset, is_64bit, &Segment {
+        flags: abi::PF_R | abi::PF_X,
+        file_offset: code_cave_file_offset,
+        vaddr: code_cave_base_vaddr,
+        file_size: jump_code_total_len,
+        mem_size: jump_code_total_len,
+    });
 
-    if is_64bit {
-        write_u32_le(&mut file_bytes, code_cave_phdr_sfo as usize + 4, (abi::PF_R | abi::PF_X).into());
-        write_u64_le(&mut file_bytes, code_cave_phdr_sfo as usize + 8, code_cave_file_offset);
-        write_u64_le(&mut file_bytes, code_cave_phdr_sfo as usize + 16, code_cave_base_vaddr);
-        write_u64_le(&mut file_bytes, code_cave_phdr_sfo as usize + 24, code_cave_base_vaddr);
-        write_u64_le(&mut file_bytes, code_cave_phdr_sfo as usize + 32, jump_code_total_len);
-        write_u64_le(&mut file_bytes, code_cave_phdr_sfo as usize + 40, code_cave_memsz);
-        write_u64_le(&mut file_bytes, code_cave_phdr_sfo as usize + 48, code_cave_align_val); // p_align = 1
-    } else {
-        // for 32-bit
-        write_u32_le(&mut file_bytes, code_cave_phdr_sfo as usize + 4, code_cave_file_offset as u32);
-        write_u32_le(&mut file_bytes, code_cave_phdr_sfo as usize + 8, code_cave_base_vaddr as u32);
-        write_u32_le(&mut file_bytes, code_cave_phdr_sfo as usize + 12, code_cave_base_vaddr as u32);
-        write_u32_le(&mut file_bytes, code_cave_phdr_sfo as usize + 16, jump_code_total_len as u32);
-        write_u32_le(&mut file_bytes, code_cave_phdr_sfo as usize + 20, code_cave_memsz as u32);
-        write_u32_le(&mut file_bytes, code_cave_phdr_sfo as usize + 24, (abi::PF_R | abi::PF_X).into());
-        write_u32_le(&mut file_bytes, code_cave_phdr_sfo as usize + 28, code_cave_align_val as u32); // p_align = 1
+    // big (but not too big) BSS (cant be too big, otherwise program doesn't execute at all)
+    // It gets a segment of its own: in the code cave's one, those 4GB would be writable AND executable
+    let bss_size = args.bss.unwrap_or(if is_64bit { 4096 } else { 256 }).saturating_mul(1024 * 1024);
+    match bss_phdr_offset {
+        _ if bss_size == 0 => log::info!("Fake .bss is turned off"),
+        None => log::warn!("Only one PT_NOTE segment in there, so no fake .bss this time"),
+        Some(offset) => {
+            let bss_vaddr = (code_cave_base_vaddr + jump_code_total_len + page_size - 1) & !(page_size - 1);
+            if !is_64bit && bss_vaddr.saturating_add(bss_size) > u32::MAX as u64 {
+                return Err("A 32-bit program can't have that much fake .bss.".into());
+            }
+            log::debug!("Fake .bss: VAddr={:#x}, p_memsz={:#x}", bss_vaddr, bss_size);
+            write_load_segment(&mut file_bytes, offset, is_64bit, &Segment {
+                flags: abi::PF_R | abi::PF_W,
+                file_offset: code_cave_file_offset,
+                vaddr: bss_vaddr,
+                file_size: 0,
+                mem_size: bss_size,
+            });
+        }
     }
-    
+
     fs::write(&args.output, file_bytes)?;
-    log::info!("ELF patched with huge bss + SHT fuckery + code cave p_align=1'. Output: {}", args.output);
+    // Keeps it executable, but not setuid
+    let mode = fs::metadata(&args.input)?.permissions().mode() & 0o777;
+    fs::set_permissions(&args.output, fs::Permissions::from_mode(mode))?;
+    log::info!("ELF patched. Output: {}", args.output);
     Ok(())
 }
 
 fn main() {
     env_logger::builder().filter_level(log::LevelFilter::Debug).init();
-    log::info!("ELF Patcher: huge BSS + SHT fuckery + code cave p_align=1 TEST"); 
-
     let args = Args::parse();
 
     match patch(&args) {
         Ok(_) => log::info!("Patching complete!!!"),
-        Err(e) => log::error!("Error during patching: {}", e),
+        Err(e) => {
+            log::error!("Error during patching: {}", e);
+            std::process::exit(1);
+        }
     }
 }
